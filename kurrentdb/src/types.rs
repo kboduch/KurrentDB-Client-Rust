@@ -141,6 +141,244 @@ where
     deserializer.deserialize_any(CredsVisitor)
 }
 
+/// Stream lifecycle or revision values used by the v2 streams protocol.
+///
+/// Unlike [`StreamState`], this type can also represent deleted and tombstoned
+/// streams, which the server may report as the actual state of a consistency
+/// check or revision conflict.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum StreamRevisionState {
+    /// No optimistic concurrency check.
+    Any,
+
+    /// The stream must exist and contain at least one record.
+    StreamExists,
+
+    /// The stream must not exist yet.
+    NoStream,
+
+    /// The stream has been soft-deleted.
+    Deleted,
+
+    /// The stream has been tombstoned and cannot be written to.
+    Tombstoned,
+
+    /// The stream is at this revision. Revision `0` is the first record.
+    StreamRevision(u64),
+
+    /// A protocol value that is not a known sentinel or a non-negative revision.
+    Unknown(i64),
+}
+
+impl StreamRevisionState {
+    /// Converts a v2 protocol revision or sentinel value into a typed state.
+    ///
+    /// Unknown negative values are preserved as [`StreamRevisionState::Unknown`]
+    /// and are never treated as stream revisions.
+    pub fn from_raw(value: i64) -> Self {
+        match value {
+            -1 => Self::NoStream,
+            -2 => Self::Any,
+            -4 => Self::StreamExists,
+            -5 => Self::Deleted,
+            -6 => Self::Tombstoned,
+            revision if revision >= 0 => Self::StreamRevision(revision as u64),
+            other => Self::Unknown(other),
+        }
+    }
+
+    /// Converts this state into the v2 protocol revision or sentinel value.
+    pub fn to_raw(self) -> crate::Result<i64> {
+        match self {
+            Self::Any => Ok(-2),
+            Self::StreamExists => Ok(-4),
+            Self::NoStream => Ok(-1),
+            Self::Deleted => Ok(-5),
+            Self::Tombstoned => Ok(-6),
+            Self::StreamRevision(revision) => i64::try_from(revision).map_err(|_| {
+                crate::Error::IllegalStateError(format!(
+                    "stream revision {revision} exceeds the v2 protocol range"
+                ))
+            }),
+            Self::Unknown(value) if value < 0 => Ok(value),
+            Self::Unknown(value) => Err(crate::Error::IllegalStateError(format!(
+                "unknown stream revision state '{value}' cannot be sent as a non-negative revision"
+            ))),
+        }
+    }
+}
+
+impl std::fmt::Display for StreamRevisionState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self)
+    }
+}
+
+impl From<StreamState> for StreamRevisionState {
+    fn from(value: StreamState) -> Self {
+        match value {
+            StreamState::Any => Self::Any,
+            StreamState::StreamExists => Self::StreamExists,
+            StreamState::NoStream => Self::NoStream,
+            StreamState::StreamRevision(revision) => Self::StreamRevision(revision),
+        }
+    }
+}
+
+impl TryFrom<StreamRevisionState> for StreamState {
+    type Error = crate::Error;
+
+    fn try_from(value: StreamRevisionState) -> std::result::Result<Self, Self::Error> {
+        match value {
+            StreamRevisionState::Any => Ok(StreamState::Any),
+            StreamRevisionState::StreamExists => Ok(StreamState::StreamExists),
+            StreamRevisionState::NoStream => Ok(StreamState::NoStream),
+            StreamRevisionState::StreamRevision(revision) => {
+                Ok(StreamState::StreamRevision(revision))
+            }
+            other => Err(crate::Error::IllegalStateError(format!(
+                "stream revision state '{other}' cannot be used as a v1 StreamState"
+            ))),
+        }
+    }
+}
+
+/// Request to append events to a single stream as part of a multi-stream append.
+#[derive(Clone, Debug)]
+pub struct AppendStreamRequest {
+    /// Target stream name.
+    pub stream_name: String,
+
+    /// Events to append to the stream.
+    pub events: Vec<EventData>,
+
+    /// Expected stream state used for optimistic concurrency control.
+    pub expected_stream_state: StreamState,
+}
+
+impl AppendStreamRequest {
+    /// Creates a request that appends `events` to `stream_name`.
+    ///
+    /// The default expected stream state is [`StreamState::Any`].
+    pub fn new(stream_name: impl Into<String>, events: impl Into<Vec<EventData>>) -> Self {
+        Self {
+            stream_name: stream_name.into(),
+            events: events.into(),
+            expected_stream_state: StreamState::Any,
+        }
+    }
+
+    /// Sets the expected stream state for this request.
+    pub fn expected_stream_state(self, state: StreamState) -> Self {
+        Self {
+            expected_stream_state: state,
+            ..self
+        }
+    }
+}
+
+/// Result of appending records to one stream during a multi-stream append.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppendStreamResult {
+    /// Stream that received the records.
+    pub stream: String,
+
+    /// Revision of the last record written to the stream.
+    pub stream_revision: i64,
+}
+
+/// Result of a successful multi-stream atomic append.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultiStreamAppendResult {
+    /// Global commit position of the last appended record.
+    pub position: i64,
+
+    /// Per-stream append results, in request order.
+    pub responses: Vec<AppendStreamResult>,
+}
+
+/// Record to append to a specific stream as part of [`AppendRecords`](crate::Client::append_records).
+#[derive(Clone, Debug)]
+pub struct StreamRecord {
+    /// Target stream name.
+    pub stream: String,
+
+    /// Event payload and metadata.
+    pub event: EventData,
+}
+
+impl StreamRecord {
+    /// Creates a record that appends `event` to `stream`.
+    pub fn new(stream: impl Into<String>, event: EventData) -> Self {
+        Self {
+            stream: stream.into(),
+            event,
+        }
+    }
+}
+
+/// Pre-commit condition evaluated before an [`append_records`](crate::Client::append_records) transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConsistencyCheck {
+    /// Asserts that a stream is at a specific revision or lifecycle state.
+    StreamState {
+        /// Stream whose state is checked.
+        stream: String,
+
+        /// Expected stream state.
+        expected_state: StreamRevisionState,
+    },
+}
+
+impl ConsistencyCheck {
+    /// Creates a stream-state consistency check.
+    pub fn stream_state(stream: impl Into<String>, expected_state: StreamRevisionState) -> Self {
+        Self::StreamState {
+            stream: stream.into(),
+            expected_state,
+        }
+    }
+}
+
+/// Result of a successful [`append_records`](crate::Client::append_records) operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppendRecordsResult {
+    /// Global commit position of the last appended record.
+    pub position: i64,
+
+    /// Resulting revision of each stream that received records.
+    pub responses: Vec<AppendStreamResult>,
+}
+
+/// A single consistency check that failed during `append_records`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConsistencyViolation {
+    /// Index of the check in the original consistency-check list.
+    pub check_index: i32,
+
+    /// Stream whose state was checked.
+    pub stream: String,
+
+    /// Expected stream state.
+    pub expected_state: StreamRevisionState,
+
+    /// Actual stream state observed by the server.
+    pub actual_state: StreamRevisionState,
+}
+
+/// Error returned when one or more consistency checks fail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppendConsistencyViolation {
+    /// Consistency checks that were violated. Satisfied checks are omitted.
+    pub violations: Vec<ConsistencyViolation>,
+}
+
+impl std::fmt::Display for AppendConsistencyViolation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} consistency check(s) violated", self.violations.len())
+    }
+}
+
 /// Constants used for expected version control.
 /// The use of expected version can be a bit tricky especially when discussing
 /// assurances given by the KurrentDB server.
@@ -1496,6 +1734,47 @@ pub enum Error {
         expected: StreamState,
         current: CurrentRevision,
     },
+    #[error("Stream revision conflict on '{stream}': expected '{expected}' but got '{actual}'")]
+    StreamRevisionConflict {
+        stream: String,
+        expected: StreamRevisionState,
+        actual: StreamRevisionState,
+    },
+    #[error("Stream '{0}' has been deleted")]
+    StreamDeleted(String),
+    #[error("Stream '{0}' has been tombstoned")]
+    StreamTombstoned(String),
+    #[error("{0}")]
+    AppendRecordSizeExceeded(Box<AppendRecordSizeExceeded>),
+    #[error("Append transaction is {size} bytes, exceeding the maximum of {max_size} bytes")]
+    AppendTransactionSizeExceeded { size: i32, max_size: i32 },
+    #[error("Stream '{0}' appears more than once in the append session")]
+    StreamAlreadyInAppendSession(String),
+    #[error("{0}")]
+    AppendConsistencyViolation(Box<AppendConsistencyViolation>),
+}
+
+/// Details for a v2 append record that exceeded the server size limit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppendRecordSizeExceeded {
+    /// Stream that the record targeted.
+    pub stream: String,
+    /// Identifier of the oversized record.
+    pub record_id: String,
+    /// Actual record size in bytes.
+    pub size: i32,
+    /// Maximum allowed record size in bytes.
+    pub max_size: i32,
+}
+
+impl std::fmt::Display for AppendRecordSizeExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Record '{}' on stream '{}' is {} bytes, exceeding the maximum of {} bytes",
+            self.record_id, self.stream, self.size, self.max_size
+        )
+    }
 }
 
 impl Error {

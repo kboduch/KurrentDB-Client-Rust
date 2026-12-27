@@ -94,6 +94,54 @@ pub fn generate() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // KurrentDB v2 streams protocol (multi-stream atomic append).
+    // Official definitions live under proto/kurrentdb/protocol/v2/streams and
+    // proto/kurrent/rpc. streams.proto and shared.proto are stored as proto3
+    // because prost-build 0.13 cannot compile protobuf editions.
+    let files = [
+        "protos/kurrentdb/protocol/v2/streams/streams.proto",
+        "protos/kurrentdb/protocol/v2/streams/errors.proto",
+        "protos/kurrent/rpc/rpc.proto",
+        "protos/kurrent/rpc/errors.proto",
+    ];
+
+    tonic_build::configure()
+        .build_server(false)
+        .bytes(&["AppendRecord.data"])
+        .extern_path(
+            ".google.rpc.Code",
+            "crate::event_store::generated::google_rpc::Code",
+        )
+        .out_dir(out_dir)
+        .compile_protos(&files, &["protos"])?;
+
+    for entry in std::fs::read_dir(out_dir)? {
+        let file = entry.unwrap();
+        let filename_string = file.file_name().into_string().expect("valid utf-8 string");
+        let new_file_name = match filename_string.as_str() {
+            "kurrentdb.protocol.v2.streams.rs" => Some("streams_v2.rs"),
+            "kurrentdb.protocol.v2.streams.errors.rs" => Some("streams_v2_errors.rs"),
+            "kurrent.rpc.rs" => Some("kurrent_rpc.rs"),
+            "google.rpc.rs" => {
+                // Keep the existing google_rpc.rs generated from the v1 protocol.
+                fs::remove_file(file.path())?;
+                None
+            }
+            "google.protobuf.rs" => {
+                // Descriptor types are unused by the client. Restore the empty stub
+                // if generation overwrote it.
+                fs::write(file.path(), "")?;
+                None
+            }
+            _ => None,
+        };
+
+        if let Some(new_file_name) = new_file_name {
+            let new_file = file.path().parent().unwrap().join(new_file_name);
+            fs::rename(file.path(), new_file)?;
+        }
+    }
+
     Ok(())
 }
 

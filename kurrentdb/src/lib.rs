@@ -68,6 +68,7 @@ mod projection_client;
 pub(crate) mod request;
 mod server_features;
 mod types;
+mod v2_streams;
 
 pub(crate) mod google {
     pub mod rpc {
@@ -79,9 +80,11 @@ pub use batch::*;
 pub use client::Client;
 pub use commands::{PersistentSubscription, ReadEvent, ReadStream, Subscription};
 pub use grpc::{ClientSettings, ClientSettingsParseError};
+pub use options::append_records::*;
 pub use options::append_to_stream::*;
 pub use options::batch_append::*;
 pub use options::delete_stream::*;
+pub use options::multi_stream_append::*;
 pub use options::persistent_subscription::*;
 pub use options::projections::*;
 pub use options::read_all::*;
@@ -98,9 +101,11 @@ pub mod prelude {
     pub use crate::client::Client;
     pub use crate::commands::{PersistentSubscription, ReadEvent, ReadStream, Subscription};
     pub use crate::grpc::{ClientSettings, ClientSettingsParseError};
+    pub use crate::options::append_records::*;
     pub use crate::options::append_to_stream::*;
     pub use crate::options::batch_append::*;
     pub use crate::options::delete_stream::*;
+    pub use crate::options::multi_stream_append::*;
     pub use crate::options::persistent_subscription::*;
     pub use crate::options::projections::*;
     pub use crate::options::read_all::*;

@@ -15,3 +15,15 @@ pub mod projections {
 pub mod streams {
     pub use super::super::generated::streams::*;
 }
+
+pub mod streams_v2 {
+    pub use super::super::generated::streams_v2::*;
+}
+
+pub mod streams_v2_errors {
+    pub use super::super::generated::streams_v2_errors::*;
+}
+
+pub mod kurrent_rpc {
+    pub use super::super::generated::kurrent_rpc::*;
+}

@@ -2,8 +2,9 @@ use crate::common::{fresh_stream_id, generate_events};
 use chrono::{Datelike, Utc};
 use futures::channel::oneshot;
 use kurrentdb::{
-    Acl, Client, ReadEvent, StreamAclBuilder, StreamMetadataBuilder, StreamMetadataResult,
-    StreamName, StreamPosition, SubscriptionEvent,
+    Acl, AppendStreamRequest, Client, ConsistencyCheck, EventData, ReadEvent, StreamAclBuilder,
+    StreamMetadataBuilder, StreamMetadataResult, StreamName, StreamPosition, StreamRecord,
+    StreamRevisionState, StreamState, SubscriptionEvent,
 };
 use std::collections::HashMap;
 use std::time::Duration;
@@ -638,6 +639,168 @@ pub async fn tests(client: Client) -> eyre::Result<()> {
     debug!("Before test_read_all_filter…");
     test_read_all_filter(&client).await?;
     debug!("Complete");
+    debug!("Before test_multi_stream_append");
+    if let Err(e) = test_multi_stream_append(&client).await {
+        if let kurrentdb::Error::UnsupportedFeature = e {
+            warn!("multi_stream_append is not supported on the server we are targeting");
+            Ok(())
+        } else {
+            Err(e)
+        }?;
+    }
+    debug!("Complete");
+    debug!("Before test_multi_stream_append_revision_conflict");
+    if let Err(e) = test_multi_stream_append_revision_conflict(&client).await {
+        if let kurrentdb::Error::UnsupportedFeature = e {
+            warn!("multi_stream_append is not supported on the server we are targeting");
+            Ok(())
+        } else {
+            Err(e)
+        }?;
+    }
+    debug!("Complete");
+    debug!("Before test_append_records");
+    if let Err(e) = test_append_records(&client).await {
+        if let kurrentdb::Error::UnsupportedFeature = e {
+            warn!("append_records is not supported on the server we are targeting");
+            Ok(())
+        } else {
+            Err(e)
+        }?;
+    }
+    debug!("Complete");
 
     Ok(())
+}
+
+async fn test_multi_stream_append(client: &Client) -> kurrentdb::Result<()> {
+    let stream1 = fresh_stream_id("multi-append-1");
+    let stream2 = fresh_stream_id("multi-append-2");
+    let event1 = EventData::json("OrderCreated", &serde_json::json!({"id": 1}))
+        .unwrap()
+        .metadata_as_json(&serde_json::json!({"tenant": "acme"}))
+        .unwrap();
+    let event2 = EventData::json("InventoryReserved", &serde_json::json!({"id": 1})).unwrap();
+
+    let result = client
+        .multi_stream_append(
+            &Default::default(),
+            vec![
+                AppendStreamRequest::new(stream1.clone(), vec![event1])
+                    .expected_stream_state(StreamState::NoStream),
+                AppendStreamRequest::new(stream2.clone(), vec![event2])
+                    .expected_stream_state(StreamState::NoStream),
+            ],
+        )
+        .await?;
+
+    assert_eq!(result.responses.len(), 2);
+    assert!(result.position >= 0);
+
+    let mut stream = client.read_stream(stream1, &Default::default()).await?;
+    let event = stream.next().await?.expect("first stream event");
+    assert_eq!(event.get_original_event().event_type, "OrderCreated");
+
+    let mut stream = client.read_stream(stream2, &Default::default()).await?;
+    let event = stream.next().await?.expect("second stream event");
+    assert_eq!(event.get_original_event().event_type, "InventoryReserved");
+
+    Ok(())
+}
+
+async fn test_multi_stream_append_revision_conflict(client: &Client) -> kurrentdb::Result<()> {
+    let stream = fresh_stream_id("multi-append-conflict");
+    let events = generate_events("conflict-seed", 2);
+    client
+        .append_to_stream(stream.clone(), &Default::default(), events)
+        .await?;
+
+    let result = client
+        .multi_stream_append(
+            &Default::default(),
+            vec![
+                AppendStreamRequest::new(
+                    stream.clone(),
+                    vec![EventData::json("ShouldFail", &serde_json::json!({"id": 2})).unwrap()],
+                )
+                .expected_stream_state(StreamState::NoStream),
+            ],
+        )
+        .await;
+
+    match result {
+        Err(kurrentdb::Error::StreamRevisionConflict {
+            stream: conflict_stream,
+            expected,
+            actual,
+        }) => {
+            assert_eq!(conflict_stream, stream);
+            assert_eq!(expected, StreamRevisionState::NoStream);
+            assert_eq!(actual, StreamRevisionState::StreamRevision(1));
+            Ok(())
+        }
+        Err(other) => Err(other),
+        Ok(_) => panic!("expected a stream revision conflict"),
+    }
+}
+
+async fn test_append_records(client: &Client) -> kurrentdb::Result<()> {
+    let stream1 = fresh_stream_id("append-records-1");
+    let stream2 = fresh_stream_id("append-records-2");
+
+    let result = client
+        .append_records(
+            &Default::default(),
+            vec![
+                StreamRecord::new(
+                    stream1.clone(),
+                    EventData::json("OrderCreated", &serde_json::json!({"id": 1})).unwrap(),
+                ),
+                StreamRecord::new(
+                    stream2.clone(),
+                    EventData::json("InventoryReserved", &serde_json::json!({"id": 1})).unwrap(),
+                ),
+            ],
+            vec![
+                ConsistencyCheck::stream_state(stream1.clone(), StreamRevisionState::NoStream),
+                ConsistencyCheck::stream_state(stream2.clone(), StreamRevisionState::NoStream),
+            ],
+        )
+        .await?;
+
+    assert_eq!(result.responses.len(), 2);
+    assert!(result.position >= 0);
+
+    let conflict = client
+        .append_records(
+            &Default::default(),
+            vec![StreamRecord::new(
+                stream1.clone(),
+                EventData::json("OrderUpdated", &serde_json::json!({"id": 1})).unwrap(),
+            )],
+            vec![ConsistencyCheck::stream_state(
+                stream1.clone(),
+                StreamRevisionState::NoStream,
+            )],
+        )
+        .await;
+
+    match conflict {
+        Err(kurrentdb::Error::AppendConsistencyViolation(error)) => {
+            assert_eq!(error.violations.len(), 1);
+            assert_eq!(error.violations[0].check_index, 0);
+            assert_eq!(error.violations[0].stream, stream1);
+            assert_eq!(
+                error.violations[0].expected_state,
+                StreamRevisionState::NoStream
+            );
+            assert_eq!(
+                error.violations[0].actual_state,
+                StreamRevisionState::StreamRevision(0)
+            );
+            Ok(())
+        }
+        Err(other) => Err(other),
+        Ok(_) => panic!("expected a consistency violation"),
+    }
 }

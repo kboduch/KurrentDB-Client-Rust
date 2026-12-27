@@ -1,11 +1,18 @@
 use crate::batch::BatchAppendClient;
 use crate::grpc::{ClientSettings, GrpcClient};
+use crate::options::append_records::AppendRecordsOptions;
 use crate::options::batch_append::BatchAppendOptions;
+use crate::options::multi_stream_append::MultiStreamAppendOptions;
 use crate::options::persistent_subscription::PersistentSubscriptionOptions;
 use crate::options::read_all::ReadAllOptions;
 use crate::options::read_stream::ReadStreamOptions;
 use crate::options::subscribe_to_stream::SubscribeToStreamOptions;
 use crate::server_features::ServerInfo;
+use crate::{
+    AppendRecordsResult, AppendStreamRequest, ConsistencyCheck, EventData, MultiStreamAppendResult,
+    StreamRecord,
+    options::append_to_stream::{AppendToStreamOptions, ToEvents},
+};
 use crate::{
     DeletePersistentSubscriptionOptions, DeleteStreamOptions, GetPersistentSubscriptionInfoOptions,
     ListPersistentSubscriptionsOptions, MetadataStreamName, PersistentSubscription,
@@ -14,10 +21,6 @@ use crate::{
     StreamMetadata, StreamMetadataResult, StreamName, SubscribeToAllOptions,
     SubscribeToPersistentSubscriptionOptions, Subscription, TombstoneStreamOptions,
     VersionedMetadata, WriteResult, commands,
-};
-use crate::{
-    EventData,
-    options::append_to_stream::{AppendToStreamOptions, ToEvents},
 };
 
 /// Represents a client to a single node. `Client` maintains a full duplex
@@ -101,6 +104,36 @@ impl Client {
         options: &BatchAppendOptions,
     ) -> crate::Result<BatchAppendClient> {
         commands::batch_append(&self.client, options).await
+    }
+
+    /// Appends events to multiple streams atomically in a single transaction.
+    ///
+    /// This uses the KurrentDB v2 streams `AppendSession` RPC. All writes succeed
+    /// or fail together. Each stream may appear only once in a session.
+    ///
+    /// Event metadata, when present, must be a JSON object whose values are strings.
+    pub async fn multi_stream_append(
+        &self,
+        options: &MultiStreamAppendOptions,
+        requests: impl IntoIterator<Item = AppendStreamRequest>,
+    ) -> crate::Result<MultiStreamAppendResult> {
+        crate::v2_streams::multi_stream_append(&self.client, options, requests).await
+    }
+
+    /// Appends records to one or more streams atomically, with optional
+    /// cross-stream consistency checks.
+    ///
+    /// Records may target different streams and keep the order supplied by the
+    /// caller. Consistency checks can reference streams that are not written to.
+    ///
+    /// Event metadata, when present, must be a JSON object whose values are strings.
+    pub async fn append_records(
+        &self,
+        options: &AppendRecordsOptions,
+        records: impl IntoIterator<Item = StreamRecord>,
+        checks: impl IntoIterator<Item = ConsistencyCheck>,
+    ) -> crate::Result<AppendRecordsResult> {
+        crate::v2_streams::append_records(&self.client, options, records, checks).await
     }
 
     /// Reads events from a given stream. The reading can be done forward and

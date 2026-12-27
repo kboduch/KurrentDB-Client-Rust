@@ -2,9 +2,11 @@ use std::time::Duration;
 
 use crate::Authentication;
 
+pub mod append_records;
 pub mod append_to_stream;
 pub mod batch_append;
 pub mod delete_stream;
+pub mod multi_stream_append;
 pub mod persistent_subscription;
 pub mod projections;
 pub mod read_all;

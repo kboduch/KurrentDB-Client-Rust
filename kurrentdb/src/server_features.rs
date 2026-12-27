@@ -16,6 +16,8 @@ bitflags! {
         const PERSISTENT_SUBSCRIPTION_GET_INFO = 16;
         const PERSISTENT_SUBSCRIPTION_MANAGEMENT = Self::PERSISTENT_SUBSCRIPTION_LIST.bits() | Self::PERSISTENT_SUBSCRIPTION_REPLAY.bits() | Self::PERSISTENT_SUBSCRIPTION_RESTART_SUBSYSTEM.bits() | Self::PERSISTENT_SUBSCRIPTION_GET_INFO.bits();
         const PERSISTENT_SUBSCRIPITON_TO_ALL = 32;
+        const MULTI_STREAM_APPEND = 64;
+        const APPEND_RECORDS = 128;
     }
 }
 
@@ -173,6 +175,13 @@ pub(crate) async fn supported_methods(
         match (method.method_name.as_str(), method.service_name.as_str()) {
             ("batchappend", "event_store.client.streams.streams") => {
                 features |= Features::BATCH_APPEND
+            }
+
+            ("appendsession", "kurrentdb.protocol.v2.streams.streamsservice") => {
+                features |= Features::MULTI_STREAM_APPEND
+            }
+            ("appendrecords", "kurrentdb.protocol.v2.streams.streamsservice") => {
+                features |= Features::APPEND_RECORDS
             }
 
             (method, "event_store.client.persistent_subscriptions.persistentsubscriptions") => {

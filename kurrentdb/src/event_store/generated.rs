@@ -12,12 +12,18 @@ use std::time::{Duration, SystemTime};
 pub mod common;
 pub mod google_rpc;
 pub mod gossip;
+#[allow(dead_code)]
+pub mod kurrent_rpc;
 pub mod monitoring;
 pub mod operations;
 pub mod persistent;
 pub mod projections;
 pub mod server_features;
 pub mod streams;
+#[allow(dead_code)]
+pub mod streams_v2;
+#[allow(dead_code)]
+pub mod streams_v2_errors;
 pub mod users;
 
 impl TryFrom<common::Uuid> for uuid::Uuid {
