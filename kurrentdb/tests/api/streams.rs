@@ -708,8 +708,21 @@ async fn test_multi_stream_append(client: &Client) -> kurrentdb::Result<()> {
     Ok(())
 }
 
+async fn assert_stream_was_not_created(client: &Client, stream: &str) -> kurrentdb::Result<()> {
+    let mut read = client.read_stream(stream, &Default::default()).await?;
+    match read.next().await {
+        Err(kurrentdb::Error::ResourceNotFound) => Ok(()),
+        Ok(None) => Ok(()),
+        Ok(Some(_)) => {
+            panic!("stream '{stream}' should have remained empty after a failed atomic append")
+        }
+        Err(other) => Err(other),
+    }
+}
+
 async fn test_multi_stream_append_revision_conflict(client: &Client) -> kurrentdb::Result<()> {
     let stream = fresh_stream_id("multi-append-conflict");
+    let untouched = fresh_stream_id("multi-append-conflict-untouched");
     let events = generate_events("conflict-seed", 2);
     client
         .append_to_stream(stream.clone(), &Default::default(), events)
@@ -719,6 +732,13 @@ async fn test_multi_stream_append_revision_conflict(client: &Client) -> kurrentd
         .multi_stream_append(
             &Default::default(),
             vec![
+                AppendStreamRequest::new(
+                    untouched.clone(),
+                    vec![
+                        EventData::json("ShouldNotCommit", &serde_json::json!({"id": 1})).unwrap(),
+                    ],
+                )
+                .expected_stream_state(StreamState::NoStream),
                 AppendStreamRequest::new(
                     stream.clone(),
                     vec![EventData::json("ShouldFail", &serde_json::json!({"id": 2})).unwrap()],
@@ -737,6 +757,7 @@ async fn test_multi_stream_append_revision_conflict(client: &Client) -> kurrentd
             assert_eq!(conflict_stream, stream);
             assert_eq!(expected, StreamRevisionState::NoStream);
             assert_eq!(actual, StreamRevisionState::StreamRevision(1));
+            assert_stream_was_not_created(client, &untouched).await?;
             Ok(())
         }
         Err(other) => Err(other),
@@ -771,13 +792,20 @@ async fn test_append_records(client: &Client) -> kurrentdb::Result<()> {
     assert_eq!(result.responses.len(), 2);
     assert!(result.position >= 0);
 
+    let untouched = fresh_stream_id("append-records-untouched");
     let conflict = client
         .append_records(
             &Default::default(),
-            vec![StreamRecord::new(
-                stream1.clone(),
-                EventData::json("OrderUpdated", &serde_json::json!({"id": 1})).unwrap(),
-            )],
+            vec![
+                StreamRecord::new(
+                    untouched.clone(),
+                    EventData::json("ShouldNotCommit", &serde_json::json!({"id": 1})).unwrap(),
+                ),
+                StreamRecord::new(
+                    stream1.clone(),
+                    EventData::json("OrderUpdated", &serde_json::json!({"id": 1})).unwrap(),
+                ),
+            ],
             vec![ConsistencyCheck::stream_state(
                 stream1.clone(),
                 StreamRevisionState::NoStream,
@@ -798,6 +826,7 @@ async fn test_append_records(client: &Client) -> kurrentdb::Result<()> {
                 error.violations[0].actual_state,
                 StreamRevisionState::StreamRevision(0)
             );
+            assert_stream_was_not_created(client, &untouched).await?;
             Ok(())
         }
         Err(other) => Err(other),
